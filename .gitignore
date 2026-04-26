@@ -1,18 +1,18 @@
-  # Python
-  __pycache__/
-  *.pyc
-  .pytest_cache/
-  .venv/
-  venv/
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
 
-  # Local data
-  data/
-  by_code/
-  output/
-  market_data/
-  metadata/
+# Local data
+data/
+by_code/
+output/
+market_data/
+metadata/
 
-  # OS/editor
-  .DS_Store
-  .vscode/
-  .idea/
+# OS/editor
+.DS_Store
+.vscode/
+.idea/
