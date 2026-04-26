@@ -10,9 +10,7 @@
   by_code/
   output/
   market_data/
-  metadata/rankings/
-  metadata/financial_scores/
-  metadata/recent_company_access.json
+  metadata/
 
   # OS/editor
   .DS_Store

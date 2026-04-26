@@ -133,14 +133,16 @@ def company_score_snapshot(code: str, history_file: Path, refresh_prices: bool =
     return snapshot
 
 
-def financial_score_snapshot(code: str, history_file: Path) -> dict[str, float | str]:
+def financial_score_snapshot(code: str, history_file: Path, force_refresh: bool = False) -> dict[str, float | str]:
     history_sig = history_file_signature(history_file)
     cache_key = (code, history_sig[0], history_sig[1])
-    if cache_key in FINANCIAL_SCORE_CACHE:
+    if force_refresh:
+        FINANCIAL_SCORE_CACHE.pop(cache_key, None)
+    elif cache_key in FINANCIAL_SCORE_CACHE:
         return FINANCIAL_SCORE_CACHE[cache_key]
 
     cache_path = financial_score_cache_path(code)
-    if cache_path.exists():
+    if not force_refresh and cache_path.exists():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
@@ -176,6 +178,17 @@ def financial_score_snapshot(code: str, history_file: Path) -> dict[str, float |
     )
     FINANCIAL_SCORE_CACHE[cache_key] = snapshot
     return snapshot
+
+
+def refresh_composite_score_rankings() -> None:
+    COMPANY_SCORE_CACHE.clear()
+    for decile in range(1, 11):
+        composite_score_ranking(force_refresh=True, decile=decile)
+
+
+def refresh_score_caches(force_financial: bool = False) -> None:
+    financial_score_deciles(force_refresh=True)
+    refresh_composite_score_rankings()
 
 
 def build_metric_payload(code: str, metric: str, history_file: Path):
@@ -437,7 +450,7 @@ def write_ranking_cache_meta(path: Path, payload: dict[str, object]) -> None:
 def composite_score_ranking(limit: int | None = None, force_refresh: bool = False, decile: int = 1) -> list[dict[str, str | float]]:
     target_basis_date = current_latest_mapping_basis_date()
     decile = min(10, max(1, int(decile)))
-    financial_rows = financial_score_deciles(force_refresh=False)
+    financial_rows = financial_score_deciles(force_refresh=force_refresh)
     candidate_codes = [str(row["stock_code"]) for row in financial_rows if int(row["decile"]) == decile]
     cache_path = RANKING_CACHE_DIR / f"composite_score_d{decile}_{target_basis_date or 'unknown'}.csv"
     meta_path = cache_path.with_suffix(".meta.json")
@@ -745,7 +758,7 @@ def build_financial_score_cache(force: bool = False) -> dict[str, int]:
                     skipped += 1
                     continue
         try:
-            financial_score_snapshot(code, path)
+            financial_score_snapshot(code, path, force_refresh=force)
         except Exception:
             continue
         computed += 1
@@ -1041,7 +1054,8 @@ class Handler(BaseHTTPRequestHandler):
             title = "미생성 히스토리 캐시 생성 완료"
             detail = "아직 없는 캐시만 생성했습니다."
         ranking_stats = precompute_operating_day_rankings(force_refresh=True, limit=100)
-        financial_score_deciles(force_refresh=True)
+        build_financial_score_cache(force=True)
+        refresh_score_caches(force_financial=False)
         ranking_cards = "".join(
             (
                 f"<div style='padding:16px; border:1px solid #e5e7eb; border-radius:18px; background:#fafaf9;'>"
@@ -1083,7 +1097,7 @@ class Handler(BaseHTTPRequestHandler):
         mode = (mode or "missing").strip().lower()
         force = mode == "force"
         stats = build_financial_score_cache(force=force)
-        financial_score_deciles(force_refresh=True)
+        refresh_score_caches(force_financial=False)
         title = "재무 점수 캐시 재계산 완료" if force else "재무 점수 캐시 생성 완료"
         detail = "히스토리 캐시가 있는 회사의 재무 점수를 전부 다시 계산했습니다." if force else "아직 없는 재무 점수 캐시만 계산했습니다."
         return f"""

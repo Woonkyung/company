@@ -63,6 +63,8 @@ def build_price_score_snapshot(
     price_cache_dir: Path,
     years: int = 2,
     refresh_prices: bool = False,
+    data_dir: Path | None = None,
+    history_file: Path | None = None,
 ) -> dict[str, float | str]:
     code = normalize_code(company_code)
     prices = fetch_naver_daily_prices(code, price_cache_dir, years=years, refresh=refresh_prices)
@@ -81,14 +83,17 @@ def build_price_score_snapshot(
     score_3m = _score_linear(return_3m, -0.30, 0.40)
     score_6m = _score_linear(return_6m, -0.40, 0.60)
     score_high = _score_linear(high_position, 0.60, 1.00)
-
-    total_points = (
+    momentum_points = (
         score_1m * 0.08
         + score_3m * 0.14
         + score_6m * 0.12
         + score_high * 0.06
     )
-    total_score = total_points / 0.40
+    momentum_score = momentum_points / 0.40
+
+    valuation = _build_valuation_score_snapshot(code, data_dir, prices, history_file=history_file)
+    valuation_score = float(valuation["valuation_score"])
+    total_score = momentum_score * 0.50 + valuation_score * 0.50
 
     return {
         "code": code,
@@ -97,7 +102,13 @@ def build_price_score_snapshot(
         "return_3m": round(return_3m * 100, 2),
         "return_6m": round(return_6m * 100, 2),
         "high_52w_ratio": round(high_position, 4),
-        "price_score_points": round(total_points, 2),
+        "momentum_score": round(momentum_score, 2),
+        "valuation_score": round(valuation_score, 2),
+        "per_score": round(float(valuation["per_score"]), 2),
+        "pbr_score": round(float(valuation["pbr_score"]), 2),
+        "psr_score": round(float(valuation["psr_score"]), 2),
+        "valuation_metric_count": int(valuation["valuation_metric_count"]),
+        "price_score_points": round(total_score, 2),
         "price_score": round(total_score, 2),
     }
 
@@ -114,21 +125,18 @@ def build_financial_score_snapshot(
 
     days_scores: list[float] = []
     day_change_metric_count = 0
-    for metric in ("dso", "dio", "dpo", "ccc"):
+    for metric in ("dio", "ccc"):
         try:
             change = build_operating_day_change(code, data_dir, history_file=history_file, metric=metric)
         except Exception:
             continue
         delta = float(change["delta_metric_value"])
-        improvement = delta if metric == "dpo" else -delta
-        days_scores.append(_score_centered_improvement(improvement, scale=10.0))
+        days_scores.append(_score_centered_improvement(-delta, scale=10.0))
         day_change_metric_count += 1
 
     operating_score = sum(days_scores) / len(days_scores) if days_scores else 0.0
     quality_value = float(quality_score["quality_score"])
-
-    total_points = operating_score * 0.30 + quality_value * 0.30
-    total_score = total_points / 0.60 if total_points > 0 else 0.0
+    total_score = operating_score * 0.30 + quality_value * 0.70
 
     return {
         "code": code,
@@ -136,7 +144,7 @@ def build_financial_score_snapshot(
         "operating_metric_count": day_change_metric_count,
         "quality_score": round(quality_value, 2),
         "quality_metric_count": quality_metric_count,
-        "financial_score_points": round(total_points, 2),
+        "financial_score_points": round(total_score, 2),
         "financial_score": round(total_score, 2),
     }
 
@@ -149,22 +157,39 @@ def build_company_score_snapshot(
     refresh_prices: bool = False,
 ) -> dict[str, float | str]:
     financial = build_financial_score_snapshot(company_code, data_dir, price_cache_dir, history_file)
-    price = build_price_score_snapshot(company_code, price_cache_dir, refresh_prices=refresh_prices)
-    composite_points = float(financial["financial_score_points"]) + float(price["price_score_points"])
-    composite_score = composite_points
+    price = build_price_score_snapshot(
+        company_code,
+        price_cache_dir,
+        refresh_prices=refresh_prices,
+        data_dir=data_dir,
+        history_file=history_file,
+    )
+    financial_score = float(financial["financial_score"])
+    price_score = float(price["price_score"])
+    financial_points = financial_score * 0.50
+    price_points = price_score * 0.50
+    composite_score = financial_points + price_points
     return {
         "code": normalize_code(company_code),
-        "financial_score": float(financial["financial_score"]),
-        "financial_score_points": float(financial["financial_score_points"]),
-        "price_score": float(price["price_score"]),
-        "price_score_points": float(price["price_score_points"]),
+        "financial_score": financial_score,
+        "financial_score_points": round(financial_points, 2),
+        "price_score": price_score,
+        "price_score_points": round(price_points, 2),
         "composite_score": round(composite_score, 2),
-        "label": _score_label(float(financial["financial_score"]), float(price["price_score"])),
+        "label": _score_label(financial_score, price_score),
         "return_1m": float(price["return_1m"]),
         "return_3m": float(price["return_3m"]),
         "return_6m": float(price["return_6m"]),
         "high_52w_ratio": float(price["high_52w_ratio"]),
+        "momentum_score": float(price["momentum_score"]),
+        "valuation_score": float(price["valuation_score"]),
+        "per_score": float(price["per_score"]),
+        "pbr_score": float(price["pbr_score"]),
+        "psr_score": float(price["psr_score"]),
+        "valuation_metric_count": int(price["valuation_metric_count"]),
+        "operating_score": float(financial["operating_score"]),
         "operating_metric_count": int(financial["operating_metric_count"]),
+        "quality_score": float(financial["quality_score"]),
         "quality_metric_count": int(financial["quality_metric_count"]),
     }
 
@@ -2483,6 +2508,129 @@ def _multiple_position_score(summary: dict[str, float | str]) -> float:
     return _score_inverse_linear(latest, low, high)
 
 
+def _build_valuation_score_snapshot(
+    company_code: str,
+    data_dir: Path | None,
+    prices: list[DailyPrice],
+    history_file: Path | None = None,
+) -> dict[str, float]:
+    per_score = 50.0
+    pbr_score = 50.0
+    psr_score = 50.0
+    metric_count = 0
+    default = {
+        "per_score": per_score,
+        "pbr_score": pbr_score,
+        "psr_score": psr_score,
+        "valuation_score": 50.0,
+        "valuation_metric_count": 0.0,
+    }
+    if data_dir is None:
+        return default
+
+    code = normalize_code(company_code)
+    matched_rows = _load_matched_rows(code, data_dir, history_file)
+    if not matched_rows:
+        return default
+
+    try:
+        income_report_type = _select_income_report_type(matched_rows)
+        share_counts = _estimate_share_counts(matched_rows, income_report_type)
+    except Exception:
+        return default
+    if not share_counts:
+        return default
+
+    try:
+        balance_report_type = _select_balance_report_type(matched_rows)
+    except Exception:
+        balance_report_type = None
+
+    quarterly_profit = _quarterize_flow_item(matched_rows, income_report_type, "profit_loss")
+    quarterly_sales = _quarterize_flow_item(matched_rows, income_report_type, "revenue")
+    per_basis = _build_ttm_eps(_build_quarterly_eps(quarterly_profit, share_counts)) if len(quarterly_profit) >= 4 else {}
+    psr_basis = _build_ttm_metric(_build_quarterly_metric_per_share(quarterly_sales, share_counts)) if len(quarterly_sales) >= 4 else {}
+    pbr_basis = _build_book_value_per_share(matched_rows, balance_report_type, share_counts) if balance_report_type else {}
+
+    per_summary = _build_multiple_summary(prices, per_basis, code=code, report_type=income_report_type, metric_name="PER", basis_name="TTM EPS")
+    if per_summary is not None:
+        per_score = _multiple_position_score(per_summary)
+        metric_count += 1
+
+    pbr_summary = _build_multiple_summary(prices, pbr_basis, code=code, report_type=balance_report_type or "", metric_name="PBR", basis_name="BPS")
+    if pbr_summary is not None:
+        pbr_score = _multiple_position_score(pbr_summary)
+        metric_count += 1
+
+    psr_summary = _build_multiple_summary(prices, psr_basis, code=code, report_type=income_report_type, metric_name="PSR", basis_name="TTM Sales/Share")
+    if psr_summary is not None:
+        psr_score = _multiple_position_score(psr_summary)
+        metric_count += 1
+
+    valuation_score = (per_score + pbr_score + psr_score) / 3.0
+    return {
+        "per_score": per_score,
+        "pbr_score": pbr_score,
+        "psr_score": psr_score,
+        "valuation_score": valuation_score,
+        "valuation_metric_count": float(metric_count),
+    }
+
+
+def _build_multiple_summary(
+    prices: list[DailyPrice],
+    basis_series: dict[date, float],
+    *,
+    code: str,
+    report_type: str,
+    metric_name: str,
+    basis_name: str,
+) -> dict[str, float | str] | None:
+    if not prices or not basis_series:
+        return None
+    series: list[DailyBandPoint] = []
+    basis_dates = sorted(basis_series)
+    basis_idx = 0
+    latest_basis: float | None = None
+    for row in prices:
+        while basis_idx < len(basis_dates) and basis_dates[basis_idx] <= row.day:
+            latest_basis = basis_series[basis_dates[basis_idx]]
+            basis_idx += 1
+        if latest_basis is None or latest_basis <= 0:
+            continue
+        multiple = row.close / latest_basis
+        series.append(
+            DailyBandPoint(
+                day=row.day,
+                close=float(row.close),
+                metric_basis=latest_basis,
+                multiple=multiple,
+                low_band=0.0,
+                q1_band=0.0,
+                mid_band=0.0,
+                q3_band=0.0,
+                high_band=0.0,
+            )
+        )
+    if not series:
+        return None
+    levels = _compute_band_levels([row.multiple for row in series if row.multiple > 0])
+    return {
+        "code": code,
+        "report_type": report_type,
+        "low_multiple": round(levels[0], 2),
+        "q1_multiple": round(levels[1], 2),
+        "mid_multiple": round(levels[2], 2),
+        "q3_multiple": round(levels[3], 2),
+        "high_multiple": round(levels[4], 2),
+        "latest_close": series[-1].close,
+        "metric_name": metric_name,
+        "basis_name": basis_name,
+        "latest_metric_basis": round(series[-1].metric_basis, 2),
+        "latest_multiple": round(series[-1].multiple, 2),
+    }
+
+
 def _build_quality_score_snapshot(
     company_code: str,
     data_dir: Path,
@@ -2541,14 +2689,19 @@ def _build_quality_score_snapshot(
     }
 
 
+SCORE_LABEL_HIGH = 65.0
+SCORE_LABEL_LOW = 45.0
+SCORE_LABEL_MID = 55.0
+
+
 def _score_label(financial_score: float, price_score: float) -> str:
-    if financial_score >= 70 and price_score >= 70:
+    if financial_score >= SCORE_LABEL_HIGH and price_score >= SCORE_LABEL_HIGH:
         return "설명되는 상승"
-    if financial_score >= 70 and price_score < 50:
+    if financial_score >= SCORE_LABEL_HIGH and price_score < SCORE_LABEL_LOW:
         return "저평가 대기"
-    if financial_score < 50 and price_score >= 70:
+    if financial_score < SCORE_LABEL_LOW and price_score >= SCORE_LABEL_HIGH:
         return "기대 선반영"
-    if financial_score >= 55 and price_score >= 55:
+    if financial_score >= SCORE_LABEL_MID and price_score >= SCORE_LABEL_MID:
         return "동행 강화"
     return "관찰 필요"
 

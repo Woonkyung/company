@@ -4,6 +4,8 @@ import pytest
 
 from company_text import MatchedRow
 from valuation_band import (
+    SCORE_LABEL_HIGH,
+    SCORE_LABEL_LOW,
     _compute_chart_y_bounds,
     _compute_overlay_axis_bounds,
     _compute_band_levels,
@@ -16,6 +18,10 @@ from valuation_band import (
     _build_ttm_metric,
     _build_ttm_eps,
     _build_turnover_days,
+    _score_centered_improvement,
+    _score_label,
+    build_company_score_snapshot,
+    build_financial_score_snapshot,
     build_operating_day_change,
     build_price_score_snapshot,
     build_operating_day_latest,
@@ -343,18 +349,137 @@ def test_compute_overlay_axis_bounds_allows_negative_metric_range() -> None:
     assert upper > 20.0
 
 
-def test_build_price_score_snapshot_includes_short_term_component(monkeypatch, tmp_path) -> None:
+def test_build_price_score_snapshot_blends_momentum_and_valuation(monkeypatch, tmp_path) -> None:
     prices = [
         type("Price", (), {"day": date(2025, 1, 1) + timedelta(days=idx), "close": 100 + idx, "open": 100 + idx, "high": 100 + idx, "low": 100 + idx, "volume": 1})()
         for idx in range(160)
     ]
 
     monkeypatch.setattr("valuation_band.fetch_naver_daily_prices", lambda *args, **kwargs: prices)
+    monkeypatch.setattr(
+        "valuation_band._build_valuation_score_snapshot",
+        lambda *args, **kwargs: {
+            "valuation_score": 20.0,
+            "per_score": 10.0,
+            "pbr_score": 20.0,
+            "psr_score": 30.0,
+            "valuation_metric_count": 2.0,
+        },
+    )
 
     snapshot = build_price_score_snapshot("005180", tmp_path)
 
     assert snapshot["return_1m"] > 0
-    assert snapshot["price_score"] > 0
+    assert snapshot["momentum_score"] > 20.0
+    assert snapshot["valuation_score"] == 20.0
+    assert snapshot["per_score"] == 10.0
+    assert snapshot["pbr_score"] == 20.0
+    assert snapshot["psr_score"] == 30.0
+    assert snapshot["valuation_metric_count"] == 2
+    assert snapshot["price_score"] == pytest.approx(round(snapshot["momentum_score"] * 0.5 + 10.0, 2))
+    assert snapshot["price_score_points"] == snapshot["price_score"]
+
+
+def test_build_financial_score_snapshot_uses_only_dio_and_ccc(monkeypatch, tmp_path) -> None:
+    requested_metrics = []
+
+    monkeypatch.setattr(
+        "valuation_band._build_quality_score_snapshot",
+        lambda code, data_dir, history_file: {"quality_score": 80.0, "quality_metric_count": 5.0},
+    )
+
+    def fake_change(code: str, data_dir, history_file=None, metric: str = ""):
+        requested_metrics.append(metric)
+        return {"delta_metric_value": 4.0 if metric == "dio" else -2.0}
+
+    monkeypatch.setattr("valuation_band.build_operating_day_change", fake_change)
+
+    snapshot = build_financial_score_snapshot("005180", tmp_path, tmp_path)
+
+    dio_score = _score_centered_improvement(-4.0, scale=10.0)
+    ccc_score = _score_centered_improvement(2.0, scale=10.0)
+    expected_operating = (dio_score + ccc_score) / 2
+    expected_financial = expected_operating * 0.30 + 80.0 * 0.70
+
+    assert requested_metrics == ["dio", "ccc"]
+    assert snapshot["operating_metric_count"] == 2
+    assert snapshot["operating_score"] == pytest.approx(round(expected_operating, 2))
+    assert snapshot["financial_score"] == pytest.approx(round(expected_financial, 2))
+    assert snapshot["financial_score_points"] == snapshot["financial_score"]
+
+
+def test_build_company_score_snapshot_reweights_points(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(
+        "valuation_band.build_financial_score_snapshot",
+        lambda *args, **kwargs: {
+            "financial_score": 80.0,
+            "financial_score_points": 80.0,
+            "operating_score": 60.0,
+            "operating_metric_count": 2,
+            "quality_score": 88.0,
+            "quality_metric_count": 5,
+        },
+    )
+    monkeypatch.setattr(
+        "valuation_band.build_price_score_snapshot",
+        lambda *args, **kwargs: {
+            "price_score": 60.0,
+            "price_score_points": 60.0,
+            "return_1m": 1.0,
+            "return_3m": 2.0,
+            "return_6m": 3.0,
+            "high_52w_ratio": 0.9,
+            "momentum_score": 70.0,
+            "valuation_score": 50.0,
+            "per_score": 40.0,
+            "pbr_score": 50.0,
+            "psr_score": 60.0,
+            "valuation_metric_count": 2,
+        },
+    )
+
+    snapshot = build_company_score_snapshot("005180", tmp_path, tmp_path)
+
+    assert snapshot["financial_score"] == 80.0
+    assert snapshot["financial_score_points"] == 40.0
+    assert snapshot["price_score"] == 60.0
+    assert snapshot["price_score_points"] == 30.0
+    assert snapshot["composite_score"] == 70.0
+    assert snapshot["valuation_score"] == 50.0
+    assert snapshot["label"] == "동행 강화"
+
+
+def test_score_label_uses_rebalanced_thresholds() -> None:
+    assert _score_label(SCORE_LABEL_HIGH, SCORE_LABEL_HIGH) == "설명되는 상승"
+    assert _score_label(SCORE_LABEL_HIGH, SCORE_LABEL_LOW - 0.1) == "저평가 대기"
+    assert _score_label(SCORE_LABEL_LOW - 0.1, SCORE_LABEL_HIGH) == "기대 선반영"
+    assert _score_label(55.0, 55.0) == "동행 강화"
+    assert _score_label(54.9, 54.9) == "관찰 필요"
+
+
+def test_build_valuation_score_snapshot_defaults_missing_metrics_to_50(monkeypatch, tmp_path) -> None:
+    prices = [
+        type("Price", (), {"day": date(2025, 1, 1) + timedelta(days=idx), "close": 100 + idx, "open": 100 + idx, "high": 100 + idx, "low": 100 + idx, "volume": 1})()
+        for idx in range(5)
+    ]
+
+    monkeypatch.setattr("valuation_band._load_matched_rows", lambda *args, **kwargs: [object()])
+    monkeypatch.setattr("valuation_band._select_income_report_type", lambda rows: "손익계산서")
+    monkeypatch.setattr("valuation_band._select_balance_report_type", lambda rows: "재무상태표")
+    monkeypatch.setattr("valuation_band._estimate_share_counts", lambda rows, report_type: {date(2024, 12, 31): 10.0})
+    monkeypatch.setattr("valuation_band._quarterize_flow_item", lambda rows, report_type, item_key: {})
+    monkeypatch.setattr("valuation_band._build_quarterly_eps", lambda quarterly_profit, annual_shares: {})
+    monkeypatch.setattr("valuation_band._build_ttm_eps", lambda metric: {})
+    monkeypatch.setattr("valuation_band._build_quarterly_metric_per_share", lambda metric, annual_shares: {})
+    monkeypatch.setattr("valuation_band._build_book_value_per_share", lambda rows, report_type, annual_shares: {})
+
+    snapshot = __import__("valuation_band")._build_valuation_score_snapshot("005180", tmp_path, prices)
+
+    assert snapshot["per_score"] == 50.0
+    assert snapshot["pbr_score"] == 50.0
+    assert snapshot["psr_score"] == 50.0
+    assert snapshot["valuation_score"] == 50.0
+    assert snapshot["valuation_metric_count"] == 0.0
 
 
 def test_render_band_html_includes_latest_values() -> None:
